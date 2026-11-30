@@ -1724,6 +1724,17 @@ class TrayApp:
             "Записи и метрики — в ~/.govorun/speech" if SPEECH_LAB
             else "Новые диктовки не сохраняются"))
 
+    def _open_speech_report(self) -> None:
+        """Собрать графики по журналу и открыть в браузере."""
+        def work() -> None:
+            try:
+                import speech_report
+                path = speech_report.build_report(open_browser=True)
+                print(f"📈 Отчёт: {path}")
+            except Exception as e:
+                print(f"[!] Не удалось собрать отчёт: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
     def _open_speech_folder(self) -> None:
         folder = Path.home() / ".govorun" / "speech"
         folder.mkdir(parents=True, exist_ok=True)
@@ -1741,6 +1752,8 @@ class TrayApp:
             pystray.MenuItem("Тренировка речи: сохранять записи",
                              lambda icon, item: self._toggle_speech_lab(),
                              checked=lambda item: SPEECH_LAB),
+            pystray.MenuItem("Статистика речи",
+                             lambda icon, item: self._open_speech_report()),
             pystray.MenuItem("Открыть папку записей",
                              lambda icon, item: self._open_speech_folder()),
             pystray.Menu.SEPARATOR,

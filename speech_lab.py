@@ -6,7 +6,7 @@ Speech Lab — дневник речи для Говоруна. Включает
 После каждой диктовки складывает в ~/.govorun/speech/:
 
     sessions/2026-11-30/14-05-12/
-        audio.ogg       звук (Opus, ~0,4 МБ за минуту)
+        audio.ogg       звук (Opus, ~0,2 МБ за минуту)
         raw.txt         что услышала модель — до пунктуации, чисел и замен
         final.txt       что вставилось
         segments.json   куски по паузам: начало, конец, текст
@@ -26,6 +26,7 @@ Speech Lab — дневник речи для Говоруна. Включает
     python speech_lab.py --analyze запись.wav      # цифры по любому файлу
     python speech_lab.py --rebuild                 # пересчитать все сессии
                                                    # (после правки fillers.txt)
+Графики и отметки «разобрано» — в speech_report.py.
 """
 
 from __future__ import annotations
@@ -59,38 +60,89 @@ SEG_MIN_WORDS   = 5
 _WORD   = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
 _VOWELS = re.compile(r"[аеёиоуыэюя]", re.IGNORECASE)
 
-FILLERS_TEMPLATE = """\
-# Словарь слов-паразитов для Speech Lab.
-# Скрипт считает всё, что здесь записано, а решает, что из этого
-# привычка, а что живая речь, человек (или ИИ, которому вы покажете цифры).
+FILLERS_TEMPLATE = r"""
+# Словарь слов-паразитов для Speech Lab
+#
+# Скрипт считает всё, что здесь записано. Решает, что из этого привычка,
+# а что живая речь, человек — или ИИ, которому вы покажете цифры.
+# Лингвисты (М. Кронгауз) напоминают: лишних слов в языке нет, слово
+# становится паразитом, когда превращается в привычку. Поэтому смотрите
+# на частоту и на место (в конце фразы, подряд, вместо паузы), а не на
+# сам факт.
+#
+# Группы — по словарю «Прагматические маркеры русской повседневной речи»
+# (СПбГУ, под ред. Н. В. Богдановой-Бегларян, 2021). Самые типичные для
+# любой устной речи, по этому словарю: вот, там, как бы, так, да.
 #
 # Формат:  название = регулярное выражение
 # Ищется в тексте модели (raw.txt): строчные буквы, без пунктуации.
-# Строка с префиксом final: ищется в итоговом тексте с пунктуацией —
-# так ловится «вот.» на месте точки.
-# Строки с # и пустые игнорируются. Правьте под себя.
+# Префикс final: — поиск в итоговом тексте с пунктуацией (так ловятся
+# «вот.» на месте точки и «да,» посреди фразы).
+# Строки с # и пустые игнорируются. Правьте под себя: закомментируйте
+# лишнее, добавьте своё в раздел «Личное». После правки старые сессии
+# пересчитываются командой  python speech_lab.py --rebuild
 
-вот = \\bвот\\b
-вот. (в конце фразы) = final:\\bвот[.!?…](?=\\s|$)
-то есть = \\bто есть\\b
-как бы = \\bкак бы\\b(?! (?:ни|не)\\b)
-типа = \\bтипа\\b
-короче = \\bкороче\\b
-ну = \\bну\\b
-значит = \\bзначит\\b
-кстати = \\bкстати\\b
-в общем / в целом = \\bв (?:общем|целом)\\b
-в принципе = \\bв принципе\\b
-на самом деле = \\bна самом деле\\b
-собственно = \\bсобственно\\b
-получается = \\bполучается\\b
-так сказать = \\bтак сказать\\b
-опять же = \\bопять же\\b
-скажем / допустим / условно = \\b(?:скажем|допустим|условно)\\b
-плюс-минус = \\bплюс[- ]минус\\b
-какой-то / что-то = \\b(?:как(?:ой|ая|ое|ие|ого|ую|им|их)|что|чем)[- ]то\\b
-да (посреди фразы) = final:\\w,\\s*да,
-э / эм / ммм = \\b(?:э+|эм+|м{2,}|а-а+)\\b
+# --- Звуки-заполнители (модель пишет их не всегда) ---
+э / эм / м-м / а-а = \b(?:э+|эм+|м{2,}|а-а+|хм+)\b
+
+# --- Заполнители паузы, пока ищется слово ---
+это самое = \bэто самое\b
+как его / её / их = \bкак (?:его|её|ее|их)\b
+или там = \bили там\b
+там (вставка) = \bтам\b
+такой / такая (вставка) = final:,\s*так(?:ой|ая|ое|ие),
+
+# --- Начало и конец фразы, смена темы ---
+вот = \bвот\b
+вот. (в конце фразы) = final:\bвот[.!?…](?=\s|$)
+ну = \bну\b
+значит = \bзначит\b
+короче / короче говоря = \bкороче(?: говоря)?\b
+так вот / ну так = \b(?:так вот|ну так)\b
+в общем / в целом = \bв (?:общем|целом)(?: то)?\b
+кстати = \bкстати\b
+да (посреди фразы) = final:\w,\s*да,
+окей / ок = \b(?:окей|ок)\b
+и так далее / и всё такое = \b(?:и так далее|и всё такое|и все такое|и тому подобное)\b
+
+# --- Самоправка ---
+то есть = \bто есть\b
+в смысле = \bв смысле\b
+иначе говоря / другими словами = \b(?:иначе говоря|другими словами)\b
+
+# --- Обращения к собеседнику ---
+знаешь / знаете = \bзнаеш?ь\b|\bзнаете\b
+понимаешь / понимаете = \bпонимаешь\b|\bпонимаете\b
+слушай / смотри = \b(?:слушай|слушайте|смотри|смотрите)\b
+
+# --- Смягчение и неуверенность ---
+как бы = \bкак бы\b(?! (?:ни|не)\b)
+типа / типа того = \bтипа(?: того)?\b
+скажем / допустим / условно = \b(?:скажем|допустим|условно)\b
+так сказать / как говорится = \b(?:так сказать|как говорится)\b
+грубо говоря = \bгрубо говоря\b
+какой-то / что-то = \b(?:как(?:ой|ая|ое|ие|ого|ую|им|их)|что|чем)[- ]то\b
+я не знаю = \bя не знаю\b
+плюс-минус = \bплюс[- ]минус\b
+в принципе = \bв принципе\b
+на самом деле = \bна самом деле\b
+собственно = \bсобственно(?: говоря)?\b
+вообще = \bвообще(?: то)?\b
+по сути / по факту = \bпо (?:сути|факту)\b
+практически / фактически = \b(?:практически|фактически)\b
+получается = \bполучается\b
+соответственно = \bсоответственно\b
+просто = \bпросто\b
+честно говоря / по правде говоря = \b(?:честно|по правде) говоря\b
+опять же = \bопять же\b
+
+# --- Разговорное (в рабочей речи обычно лишнее) ---
+реально / конкретно / чисто = \b(?:реально|конкретно|чисто)\b
+походу / по ходу = \bпо ?ходу\b
+блин = \bблин\b
+
+# --- Личное ---
+# сюда — свои слова, которые заметили за собой
 """
 
 
@@ -292,12 +344,18 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         hi = max(seg_rates); lo = min(seg_rates)
         m["segment_wpm_max"] = round(hi[0], 1)
         m["segment_wpm_min"] = round(lo[0], 1)
+        # Как часто выходишь из своего темпа в этой диктовке: доля кусков
+        # быстрее и медленнее собственной медианы на четверть
+        med_rate = float(np.median([r for r, _ in seg_rates]))
+        m["segments_fast_pct"] = round(100 * sum(r > med_rate * 1.25 for r, _ in seg_rates) / len(seg_rates))
+        m["segments_slow_pct"] = round(100 * sum(r < med_rate * 0.75 for r, _ in seg_rates) / len(seg_rates))
         for key, (rate, i) in (("fastest_segment", hi), ("slowest_segment", lo)):
             s = segments[i]
             ev[key] = {"start_s": s["start"], "end_s": s["end"],
                        "wpm": round(rate, 1), "text": s["text"]}
     else:
         m["segment_wpm_max"] = m["segment_wpm_min"] = None
+        m["segments_fast_pct"] = m["segments_slow_pct"] = None
 
     # --- Повторы слов подряд: «я я», «в том в том» ---
     reps = []
@@ -325,8 +383,8 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
     # --- Высота голоса ---
     pt = _pitch(audio, sr) if speech else None
     if pt is None or pt[1].size < 50:
-        for k in ("pitch_median_hz", "pitch_range_st", "pitch_sd_st",
-                  "monotone_pct", "lively_pct"):
+        for k in ("pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz",
+                  "pitch_range_st", "pitch_sd_st", "monotone_pct", "lively_pct"):
             m[k] = None
     else:
         t, f0 = pt
@@ -334,6 +392,7 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         st = _st(f0, med)
         p5, p95 = np.quantile(f0, [0.05, 0.95])
         m["pitch_median_hz"] = round(med, 1)
+        m["pitch_p5_hz"], m["pitch_p95_hz"] = round(float(p5), 1), round(float(p95), 1)
         m["pitch_range_st"] = round(float(12 * np.log2(p95 / p5)), 1)
         m["pitch_sd_st"] = round(float(np.std(st)), 2)
         mono = live = total = 0
@@ -368,9 +427,9 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
 LOG_FIELDS = [
     "datetime", "session", "duration_s", "active_s", "speech_s", "speech_share",
     "words", "wpm", "wpm_speech", "syllables_per_s",
-    "segment_wpm_max", "segment_wpm_min",
+    "segment_wpm_max", "segment_wpm_min", "segments_fast_pct", "segments_slow_pct",
     "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s",
-    "pitch_median_hz", "pitch_range_st", "pitch_sd_st",
+    "pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz", "pitch_range_st", "pitch_sd_st",
     "monotone_pct", "lively_pct", "loudness_range_db",
     "repeats", "fillers_total", "fillers_per_1000", "fillers",
     "engine", "pasted",
@@ -394,8 +453,32 @@ def _write_audio(path_noext: Path, audio: np.ndarray, sr: int) -> Path:
         return p
 
 
+def _read_log() -> list[dict]:
+    if not LOG_PATH.exists():
+        return []
+    with LOG_PATH.open(newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_log(rows: list[dict]) -> None:
+    LAB_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LOG_PATH.with_suffix(".csv.tmp")
+    with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+    tmp.replace(LOG_PATH)
+
+
 def _append_log(row: dict) -> None:
     LAB_DIR.mkdir(parents=True, exist_ok=True)
+    # Набор колонок поменялся в новой версии — переписываем журнал под новую
+    # шапку, иначе новые строки съедут относительно старых
+    if LOG_PATH.exists():
+        with LOG_PATH.open(newline="", encoding="utf-8-sig") as f:
+            header = next(csv.reader(f), [])
+        if header != LOG_FIELDS:
+            _write_log(_read_log())
     new = not LOG_PATH.exists()
     # utf-8-sig — чтобы Excel открыл кириллицу без плясок
     with LOG_PATH.open("a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
@@ -470,12 +553,14 @@ def _load_audio(path: Path) -> tuple[np.ndarray, int]:
 
 
 def _rebuild() -> None:
-    """Пересчитать метрики всех сохранённых сессий и собрать журнал заново."""
+    """Пересчитать метрики сохранённых сессий. Строки журнала по сессиям,
+    которые уже удалены по сроку, остаются как были."""
     if not SESSIONS_DIR.exists():
         print("Сессий нет.")
         return
     if LOG_PATH.exists():
-        LOG_PATH.replace(LOG_PATH.with_suffix(".csv.bak"))
+        shutil.copy2(LOG_PATH, LOG_PATH.with_suffix(".csv.bak"))
+    old = {r.get("session"): r for r in _read_log()}
     n = 0
     for d in sorted(p for p in SESSIONS_DIR.glob("*/*") if p.is_dir()):
         audio_p = next(iter(sorted(d.glob("audio.*"))), None)
@@ -488,12 +573,16 @@ def _rebuild() -> None:
         m, ev = compute(audio, sr, segs, raw, fin)
         (d / "metrics.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
         (d / "events.json").write_text(json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
+        sid = f"{d.parent.name}/{d.name}"
+        prev = old.get(sid, {})
         row = dict(m)
-        row["datetime"] = f"{d.parent.name} {d.name.replace('-', ':')}"
-        row["session"] = f"{d.parent.name}/{d.name}"
+        row["datetime"] = prev.get("datetime") or f"{d.parent.name} {d.name.replace('-', ':')}"
+        row["session"] = sid
         row["fillers"] = json.dumps(m["fillers"], ensure_ascii=False)
-        _append_log(row)
+        row["engine"], row["pasted"] = prev.get("engine", ""), prev.get("pasted", "")
+        old[sid] = row
         n += 1
+    _write_log(sorted(old.values(), key=lambda r: r.get("datetime") or ""))
     print(f"Пересчитано сессий: {n}. Журнал: {LOG_PATH}")
 
 
