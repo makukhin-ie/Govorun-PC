@@ -57,6 +57,9 @@ MONOTONE_ST     = 1.5     # разброс высоты в окне меньше
 LIVELY_ST       = 3.0     # больше — живо
 SEG_MIN_SEC     = 3.0     # куски короче не участвуют в рейтинге темпа
 SEG_MIN_WORDS   = 5
+LOCAL_WIN_SEC   = 3.0     # окно для темпа внутри диктовки
+LOCAL_STEP_SEC  = 0.5
+LOCAL_MIN_SPEECH = 1.5    # в окне должно быть хотя бы столько речи
 
 _WORD   = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
 _VOWELS = re.compile(r"[аеёиоуыэюя]", re.IGNORECASE)
@@ -223,8 +226,18 @@ def _pitch(audio: np.ndarray, sr: int):
     except ImportError:
         return None
     snd = parselmouth.Sound(audio.astype(np.float64), sampling_frequency=sr)
-    p = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=400.0)
+    # Два прохода: первый широкий, второй — в границах этого голоса
+    # (от 0,75 нижней четверти до 1,5 верхней). С одним широким проходом
+    # трекер то и дело «проваливается» на октаву вниз на концах слов,
+    # и диапазон раздувается на 5–7 полутонов
+    p = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=500.0)
     f0 = p.selected_array["frequency"]
+    voiced = f0[f0 > 0]
+    if voiced.size >= 50:
+        q1, q3 = np.quantile(voiced, [0.25, 0.75])
+        p = snd.to_pitch(time_step=0.01, pitch_floor=max(50.0, 0.75 * q1),
+                         pitch_ceiling=1.5 * q3)
+        f0 = p.selected_array["frequency"]
     t  = p.xs()
     keep = f0 > 0
     return t[keep], f0[keep]
@@ -299,6 +312,37 @@ def _boundary_flags(raw_words: list[str], final_text: str) -> list[bool | None] 
         for k in range(size):
             flags[a + k] = ends[b + k]
     return flags
+
+
+def _nuclei(audio: np.ndarray, sr: int) -> np.ndarray | None:
+    """Моменты слогов по звуку: пики громкости гласных, между соседними —
+    провал хотя бы на 1,5 дБ, не ближе 80 мс. Текст не нужен — поэтому так
+    видно, где внутри куска речь шла быстрее, а где медленнее.
+    На записях Ивана считает 0,9–1,05 слога на каждую гласную текста."""
+    try:
+        import parselmouth
+    except ImportError:
+        return None
+    snd = parselmouth.Sound(audio.astype(np.float64), sampling_frequency=sr)
+    inten = snd.to_intensity(minimum_pitch=120.0, time_step=0.005)
+    iv, t = inten.values[0], inten.xs()
+    if iv.size < 10:
+        return np.array([])
+    thr = float(np.quantile(iv, 0.99)) - 25.0
+    half = 8                                       # ±40 мс — локальный максимум
+    cand = [i for i in range(half, iv.size - half)
+            if iv[i] >= thr and iv[i] == iv[i - half:i + half + 1].max()]
+    kept: list[int] = []
+    for i in cand:
+        if kept:
+            j = kept[-1]
+            dip = min(iv[j], iv[i]) - float(iv[j:i + 1].min())
+            if t[i] - t[j] < 0.08 or dip < 1.5:
+                if iv[i] > iv[j]:
+                    kept[-1] = i                   # оставляем более громкий
+                continue
+        kept.append(i)
+    return t[kept]
 
 
 def compute(audio: np.ndarray, sr: int, segments: list[dict],
@@ -406,6 +450,41 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         m["segment_syl_max"] = m["segment_syl_min"] = None
         m["segments_fast_pct"] = m["segments_slow_pct"] = None
 
+    # --- Темп внутри диктовки: окна по 3 с со сдвигом 0,5 с ---
+    # Слоги считаем по звуку, а масштаб берём из текста: число пиков
+    # подгоняется под число гласных, чтобы уровень совпадал с «слогов/с»
+    nuc = _nuclei(audio, sr) if speech else None
+    local = []
+    if nuc is not None and nuc.size >= 10 and syl:
+        scale = min(2.0, max(0.5, syl / nuc.size))
+        w0 = first * fsec
+        while w0 + LOCAL_WIN_SEC <= last * fsec + 1e-6:
+            a0, b0 = int(w0 / fsec), int((w0 + LOCAL_WIN_SEC) / fsec)
+            sp_s = float(sp[a0:b0].sum()) * fsec
+            if sp_s >= LOCAL_MIN_SPEECH:
+                n = int(((nuc >= w0) & (nuc < w0 + LOCAL_WIN_SEC)).sum())
+                local.append((n * scale / sp_s, w0))
+            w0 += LOCAL_STEP_SEC
+    if len(local) >= 5:
+        rates = np.array([r for r, _ in local])
+        med = float(np.median(rates))
+        m["local_rate_p10"], m["local_rate_p90"] = (round(float(x), 2) for x in np.quantile(rates, [0.1, 0.9]))
+        m["local_rate_cv_pct"] = round(float(np.std(rates) / np.mean(rates) * 100))
+        m["local_fast_pct"] = round(100 * float((rates > med * 1.25).mean()))
+        m["local_slow_pct"] = round(100 * float((rates < med * 0.75).mean()))
+        def spot(rate, w0):
+            k0 = _said(segments, w0, voiced, fsec)
+            k1 = _said(segments, w0 + LOCAL_WIN_SEC, voiced, fsec)
+            return {"start_s": round(w0, 2), "end_s": round(w0 + LOCAL_WIN_SEC, 2),
+                    "syl_per_s": round(rate, 2),
+                    "text": " ".join(raw_words[k0:max(k1, k0 + 1)])}
+        ev["fastest_spot"] = spot(*max(local))
+        ev["slowest_spot"] = spot(*min(local))
+    else:
+        for k in ("local_rate_p10", "local_rate_p90", "local_rate_cv_pct",
+                  "local_fast_pct", "local_slow_pct"):
+            m[k] = None
+
     # --- Повторы слов подряд: «я я», «в том в том» ---
     reps = []
     for k in (1, 2):
@@ -478,6 +557,7 @@ LOG_FIELDS = [
     "words", "wpm", "wpm_speech", "syllables_per_s", "syllables_per_s_total",
     "segment_wpm_max", "segment_wpm_min", "segment_syl_max", "segment_syl_min",
     "segments_fast_pct", "segments_slow_pct",
+    "local_rate_p10", "local_rate_p90", "local_rate_cv_pct", "local_fast_pct", "local_slow_pct",
     "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s", "pauses_at_boundary_pct",
     "pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz", "pitch_range_st", "pitch_sd_st",
     "monotone_pct", "lively_pct", "loudness_range_db",
