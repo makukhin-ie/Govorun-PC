@@ -1729,8 +1729,8 @@ class TrayApp:
         def work() -> None:
             try:
                 import speech_report
-                path = speech_report.build_report(open_browser=True)
-                print(f"📈 Отчёт: {path}")
+                url = speech_report.serve(open_browser=True)
+                print(f"📈 Отчёт: {url}")
             except Exception as e:
                 print(f"[!] Не удалось собрать отчёт: {e}")
         threading.Thread(target=work, daemon=True).start()

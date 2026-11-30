@@ -32,6 +32,7 @@ Speech Lab — дневник речи для Говоруна. Включает
 from __future__ import annotations
 
 import csv
+import difflib
 import json
 import re
 import shutil
@@ -259,16 +260,11 @@ def _ctx(segments: list[dict], t: float, before: bool = True) -> str:
     return segments[i]["text"]
 
 
-def _around(segments: list[dict], t: float, voiced: np.ndarray, fsec: float,
-            n: int = 8) -> tuple[str, str]:
-    """Слова до и после момента t. Время слов модель не отдаёт, поэтому место
-    внутри куска оцениваем по звучащему времени: если до t прозвучала треть
-    речи куска — значит, сказана треть его слов. Тишина в кусок не считается,
+def _said(segments: list[dict], t: float, voiced: np.ndarray, fsec: float) -> int:
+    """Сколько слов сказано к моменту t. Время слов модель не отдаёт, поэтому
+    место внутри куска оцениваем по звучащему времени: если до t прозвучала
+    треть речи куска — значит, сказана треть его слов. Тишина в счёт не идёт,
     иначе пауза в конце куска «съезжала» бы на середину текста."""
-    words_all = [(i, w) for i, s in enumerate(segments) for w in s["text"].split()]
-    if not words_all:
-        return "", ""
-    # Сколько слов сказано к моменту t: по каждому куску — доля его речи до t
     said = 0.0
     for s in segments:
         a, b = int(s["start"] / fsec), int(s["end"] / fsec)
@@ -276,9 +272,33 @@ def _around(segments: list[dict], t: float, voiced: np.ndarray, fsec: float,
         total = float(voiced[a:b].sum())
         if total > 0:
             said += len(s["text"].split()) * float(voiced[a:cut].sum()) / total
-    k = int(round(said))
-    flat = [w for _, w in words_all]
+    return int(round(said))
+
+
+def _around(segments: list[dict], t: float, voiced: np.ndarray, fsec: float,
+            n: int = 8) -> tuple[str, str]:
+    """Слова до и после момента t."""
+    flat = [w for s in segments for w in s["text"].split()]
+    k = _said(segments, t, voiced, fsec)
     return " ".join(flat[max(0, k - n):k]), " ".join(flat[k:k + n])
+
+
+def _boundary_flags(raw_words: list[str], final_text: str) -> list[bool | None] | None:
+    """Для каждого слова модели: стоит ли после него знак препинания в итоговом
+    тексте (. , ! ? ; : … —). Слова сопоставляются по совпадению, а не по
+    номеру: числа и словарь замен меняют их количество. None — пунктуации
+    в тексте нет вовсе (выключена), судить не по чему."""
+    toks = re.findall(r"[0-9A-Za-zА-Яа-яЁё-]+[^\sA-Za-zА-Яа-яЁё0-9]*", final_text)
+    if not toks or not re.search(r"[.,!?;:…]", final_text):
+        return None
+    fw = [re.sub(r"[^0-9a-zа-яё-]", "", t.lower()) for t in toks]
+    ends = [bool(re.search(r"[.,!?;:…—]$", t)) for t in toks]
+    flags: list[bool | None] = [None] * len(raw_words)
+    sm = difflib.SequenceMatcher(None, raw_words, fw, autojunk=False)
+    for a, b, size in sm.get_matching_blocks():
+        for k in range(size):
+            flags[a + k] = ends[b + k]
+    return flags
 
 
 def compute(audio: np.ndarray, sr: int, segments: list[dict],
@@ -301,9 +321,17 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         # Провалы короче MICRO_GAP_SEC — стыки слов и смычки согласных, это
         # ещё речь. Иначе время речи занижается, а темп артикуляции завышается
         speech = active - sum(g for g, _ in gaps if g >= MICRO_GAP_SEC)
+        # Маска речи: звук плюс короткие провалы внутри неё
+        sp = np.zeros_like(voiced)
+        sp[first:last] = True
+        for g, st0 in gaps:
+            if g >= MICRO_GAP_SEC:
+                a0 = int(round(st0 / fsec))
+                sp[a0:a0 + int(round(g / fsec))] = False
     else:
         active = speech = 0.0
         gaps = []
+        sp = voiced
     m["active_s"] = round(active, 2)
     m["speech_s"] = round(speech, 2)
     m["speech_share"] = round(speech / active, 3) if active else None
@@ -313,9 +341,22 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
     m["pauses_05_per_min"] = round(len(short) / mins, 2) if mins else None
     m["pauses_2_per_min"]  = round(len(long_) / mins, 2) if mins else None
     m["longest_pause_s"]   = round(max((g[0] for g in gaps), default=0.0), 2)
+    # Где стоят паузы: на границе фразы (после точки или запятой по версии
+    # модели пунктуации) или посреди неё
+    raw_words = _words(raw_text)
+    flags = _boundary_flags(raw_words, final_text)
+    def at_boundary(t: float) -> bool | None:
+        if flags is None:
+            return None
+        k = _said(segments, t, voiced, fsec)
+        return flags[k - 1] if 0 < k <= len(flags) else None
+    marks = [at_boundary(st0) for _, st0 in short]
+    known = [x for x in marks if x is not None]
+    m["pauses_at_boundary_pct"] = round(100 * sum(known) / len(known)) if known else None
     ev["longest_pauses"] = [
-        dict(zip(("at_s", "length_s", "before", "after"),
-                 (round(s, 2), round(l, 2), *_around(segments, s, voiced, fsec))))
+        dict(zip(("at_s", "length_s", "before", "after", "at_boundary"),
+                 (round(s, 2), round(l, 2), *_around(segments, s, voiced, fsec),
+                  at_boundary(s))))
         for l, s in sorted(short, reverse=True)[:3]
     ]
 
@@ -327,23 +368,30 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         m["loudness_range_db"] = None
 
     # --- Темп ---
-    words = _words(raw_text)
+    words = raw_words
     m["words"] = len(words)
     m["wpm"] = round(len(words) / mins, 1) if mins else None
     m["wpm_speech"] = round(len(words) / (speech / 60), 1) if speech else None
     syl = len(_VOWELS.findall(raw_text))
     m["syllables_per_s"] = round(syl / speech, 2) if speech else None
+    m["syllables_per_s_total"] = round(syl / active, 2) if active else None
 
-    seg_rates = []
+    # Темп по кускам — тоже без пауз внутри куска, чтобы сравнивался
+    # с общим темпом без пауз
+    seg_rates, seg_syl = [], []
     for i, s in enumerate(segments):
         n = len(_words(s["text"]))
-        d = s["end"] - s["start"]
-        if d >= SEG_MIN_SEC and n >= SEG_MIN_WORDS:
+        a, b = int(s["start"] / fsec), int(s["end"] / fsec)
+        d = float(sp[a:b].sum()) * fsec
+        if d >= SEG_MIN_SEC * 0.5 and n >= SEG_MIN_WORDS:
             seg_rates.append((n / d * 60, i))
+            seg_syl.append(len(_VOWELS.findall(s["text"])) / d)
     if seg_rates:
         hi = max(seg_rates); lo = min(seg_rates)
         m["segment_wpm_max"] = round(hi[0], 1)
         m["segment_wpm_min"] = round(lo[0], 1)
+        m["segment_syl_max"] = round(max(seg_syl), 2)
+        m["segment_syl_min"] = round(min(seg_syl), 2)
         # Как часто выходишь из своего темпа в этой диктовке: доля кусков
         # быстрее и медленнее собственной медианы на четверть
         med_rate = float(np.median([r for r, _ in seg_rates]))
@@ -355,6 +403,7 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
                        "wpm": round(rate, 1), "text": s["text"]}
     else:
         m["segment_wpm_max"] = m["segment_wpm_min"] = None
+        m["segment_syl_max"] = m["segment_syl_min"] = None
         m["segments_fast_pct"] = m["segments_slow_pct"] = None
 
     # --- Повторы слов подряд: «я я», «в том в том» ---
@@ -426,9 +475,10 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
 # ============================================================
 LOG_FIELDS = [
     "datetime", "session", "duration_s", "active_s", "speech_s", "speech_share",
-    "words", "wpm", "wpm_speech", "syllables_per_s",
-    "segment_wpm_max", "segment_wpm_min", "segments_fast_pct", "segments_slow_pct",
-    "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s",
+    "words", "wpm", "wpm_speech", "syllables_per_s", "syllables_per_s_total",
+    "segment_wpm_max", "segment_wpm_min", "segment_syl_max", "segment_syl_min",
+    "segments_fast_pct", "segments_slow_pct",
+    "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s", "pauses_at_boundary_pct",
     "pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz", "pitch_range_st", "pitch_sd_st",
     "monotone_pct", "lively_pct", "loudness_range_db",
     "repeats", "fillers_total", "fillers_per_1000", "fillers",
