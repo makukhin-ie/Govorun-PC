@@ -47,6 +47,7 @@ LOG_PATH     = LAB_DIR / "speech_log.csv"
 FILLERS_PATH = SCRIPT_DIR / "fillers.txt"
 
 FRAME_MS        = 20      # окно анализа громкости
+MICRO_GAP_SEC   = 0.25    # провалы короче — ещё речь (стыки слов, смычки)
 PAUSE_SHORT_SEC = 0.5     # пауза, которую слышно
 PAUSE_LONG_SEC  = 2.0     # длинная пауза
 PITCH_WIN_SEC   = 10.0    # окно для «монотонно / живо»
@@ -77,6 +78,7 @@ FILLERS_TEMPLATE = """\
 короче = \\bкороче\\b
 ну = \\bну\\b
 значит = \\bзначит\\b
+кстати = \\bкстати\\b
 в общем / в целом = \\bв (?:общем|целом)\\b
 в принципе = \\bв принципе\\b
 на самом деле = \\bна самом деле\\b
@@ -205,17 +207,26 @@ def _ctx(segments: list[dict], t: float, before: bool = True) -> str:
     return segments[i]["text"]
 
 
-def _around(segments: list[dict], t: float, n: int = 8) -> tuple[str, str]:
+def _around(segments: list[dict], t: float, voiced: np.ndarray, fsec: float,
+            n: int = 8) -> tuple[str, str]:
     """Слова до и после момента t. Время слов модель не отдаёт, поэтому место
-    внутри куска оцениваем пропорционально: середина куска — середина текста."""
-    i = _segment_at(segments, t)
-    if i is None:
-        return _ctx(segments, t, True)[-80:], _ctx(segments, t, False)[:80]
-    s = segments[i]
-    w = s["text"].split()
-    d = max(s["end"] - s["start"], 1e-6)
-    k = int(round(len(w) * (t - s["start"]) / d))
-    return " ".join(w[max(0, k - n):k]), " ".join(w[k:k + n])
+    внутри куска оцениваем по звучащему времени: если до t прозвучала треть
+    речи куска — значит, сказана треть его слов. Тишина в кусок не считается,
+    иначе пауза в конце куска «съезжала» бы на середину текста."""
+    words_all = [(i, w) for i, s in enumerate(segments) for w in s["text"].split()]
+    if not words_all:
+        return "", ""
+    # Сколько слов сказано к моменту t: по каждому куску — доля его речи до t
+    said = 0.0
+    for s in segments:
+        a, b = int(s["start"] / fsec), int(s["end"] / fsec)
+        cut = min(max(int(t / fsec), a), b)
+        total = float(voiced[a:b].sum())
+        if total > 0:
+            said += len(s["text"].split()) * float(voiced[a:cut].sum()) / total
+    k = int(round(said))
+    flat = [w for _, w in words_all]
+    return " ".join(flat[max(0, k - n):k]), " ".join(flat[k:k + n])
 
 
 def compute(audio: np.ndarray, sr: int, segments: list[dict],
@@ -233,9 +244,11 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
     if vruns:
         first, last = vruns[0][0], vruns[-1][1]
         active = (last - first) * fsec
-        speech = float(voiced[first:last].sum()) * fsec
         gaps = [((b0 - a1) * fsec, a1 * fsec)                 # (длина, начало)
                 for (a0, a1), (b0, b1) in zip(vruns, vruns[1:])]
+        # Провалы короче MICRO_GAP_SEC — стыки слов и смычки согласных, это
+        # ещё речь. Иначе время речи занижается, а темп артикуляции завышается
+        speech = active - sum(g for g, _ in gaps if g >= MICRO_GAP_SEC)
     else:
         active = speech = 0.0
         gaps = []
@@ -250,7 +263,7 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
     m["longest_pause_s"]   = round(max((g[0] for g in gaps), default=0.0), 2)
     ev["longest_pauses"] = [
         dict(zip(("at_s", "length_s", "before", "after"),
-                 (round(s, 2), round(l, 2), *_around(segments, s + l / 2))))
+                 (round(s, 2), round(l, 2), *_around(segments, s, voiced, fsec))))
         for l, s in sorted(short, reverse=True)[:3]
     ]
 
