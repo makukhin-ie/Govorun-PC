@@ -223,8 +223,18 @@ def _pitch(audio: np.ndarray, sr: int):
     except ImportError:
         return None
     snd = parselmouth.Sound(audio.astype(np.float64), sampling_frequency=sr)
-    p = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=400.0)
+    # Два прохода: первый широкий, второй — в границах этого голоса
+    # (от 0,75 нижней четверти до 1,5 верхней). С одним широким проходом
+    # трекер то и дело «проваливается» на октаву вниз на концах слов,
+    # и диапазон раздувается на 5–7 полутонов
+    p = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=500.0)
     f0 = p.selected_array["frequency"]
+    voiced = f0[f0 > 0]
+    if voiced.size >= 50:
+        q1, q3 = np.quantile(voiced, [0.25, 0.75])
+        p = snd.to_pitch(time_step=0.01, pitch_floor=max(50.0, 0.75 * q1),
+                         pitch_ceiling=1.5 * q3)
+        f0 = p.selected_array["frequency"]
     t  = p.xs()
     keep = f0 > 0
     return t[keep], f0[keep]
