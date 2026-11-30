@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""
+Speech Lab — дневник речи для Говоруна. Включается в трее:
+«Тренировка речи: сохранять записи».
+
+После каждой диктовки складывает в ~/.govorun/speech/:
+
+    sessions/2026-11-30/14-05-12/
+        audio.ogg       звук (Opus, ~0,4 МБ за минуту)
+        raw.txt         что услышала модель — до пунктуации, чисел и замен
+        final.txt       что вставилось
+        segments.json   куски по паузам: начало, конец, текст
+        metrics.json    все цифры этой диктовки
+        events.json     выбросы: самые быстрые и медленные куски, длинные
+                        паузы, пики и провалы высоты голоса, повторы слов
+    speech_log.csv      одна строка на диктовку — для трендов, не чистится
+
+Скрипт только считает. Толковать цифры — дело человека или ИИ, которому
+вы их покажете. Папки сессий старше SPEECH_LAB_DAYS дней удаляются,
+журнал speech_log.csv остаётся.
+
+Высота голоса считается через praat-parselmouth. Не установлен — эти
+поля будут пустыми, остальное посчитается.
+
+Отдельно от Говоруна:
+    python speech_lab.py --analyze запись.wav      # цифры по любому файлу
+    python speech_lab.py --rebuild                 # пересчитать все сессии
+                                                   # (после правки fillers.txt)
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import re
+import shutil
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+
+SCRIPT_DIR   = Path(__file__).resolve().parent
+LAB_DIR      = Path.home() / ".govorun" / "speech"
+SESSIONS_DIR = LAB_DIR / "sessions"
+LOG_PATH     = LAB_DIR / "speech_log.csv"
+FILLERS_PATH = SCRIPT_DIR / "fillers.txt"
+
+FRAME_MS        = 20      # окно анализа громкости
+PAUSE_SHORT_SEC = 0.5     # пауза, которую слышно
+PAUSE_LONG_SEC  = 2.0     # длинная пауза
+PITCH_WIN_SEC   = 10.0    # окно для «монотонно / живо»
+MONOTONE_ST     = 1.5     # разброс высоты в окне меньше — монотонно
+LIVELY_ST       = 3.0     # больше — живо
+SEG_MIN_SEC     = 3.0     # куски короче не участвуют в рейтинге темпа
+SEG_MIN_WORDS   = 5
+
+_WORD   = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
+_VOWELS = re.compile(r"[аеёиоуыэюя]", re.IGNORECASE)
+
+FILLERS_TEMPLATE = """\
+# Словарь слов-паразитов для Speech Lab.
+# Скрипт считает всё, что здесь записано, а решает, что из этого
+# привычка, а что живая речь, человек (или ИИ, которому вы покажете цифры).
+#
+# Формат:  название = регулярное выражение
+# Ищется в тексте модели (raw.txt): строчные буквы, без пунктуации.
+# Строка с префиксом final: ищется в итоговом тексте с пунктуацией —
+# так ловится «вот.» на месте точки.
+# Строки с # и пустые игнорируются. Правьте под себя.
+
+вот = \\bвот\\b
+вот. (в конце фразы) = final:\\bвот[.!?…](?=\\s|$)
+то есть = \\bто есть\\b
+как бы = \\bкак бы\\b(?! (?:ни|не)\\b)
+типа = \\bтипа\\b
+короче = \\bкороче\\b
+ну = \\bну\\b
+значит = \\bзначит\\b
+в общем / в целом = \\bв (?:общем|целом)\\b
+в принципе = \\bв принципе\\b
+на самом деле = \\bна самом деле\\b
+собственно = \\bсобственно\\b
+получается = \\bполучается\\b
+так сказать = \\bтак сказать\\b
+опять же = \\bопять же\\b
+скажем / допустим / условно = \\b(?:скажем|допустим|условно)\\b
+плюс-минус = \\bплюс[- ]минус\\b
+какой-то / что-то = \\b(?:как(?:ой|ая|ое|ие|ого|ую|им|их)|что|чем)[- ]то\\b
+да (посреди фразы) = final:\\w,\\s*да,
+э / эм / ммм = \\b(?:э+|эм+|м{2,}|а-а+)\\b
+"""
+
+
+# ============================================================
+# Словарь паразитов
+# ============================================================
+def load_fillers() -> list[tuple[str, str, re.Pattern]]:
+    """[(название, 'raw'|'final', шаблон)]. Нет файла — создаём шаблон."""
+    if not FILLERS_PATH.exists():
+        try:
+            FILLERS_PATH.write_text(FILLERS_TEMPLATE, encoding="utf-8")
+        except Exception as e:
+            print(f"[!] Speech Lab: не удалось создать {FILLERS_PATH.name}: {e}")
+    try:
+        lines = FILLERS_PATH.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        lines = FILLERS_TEMPLATE.splitlines()
+
+    out = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, rx = (s.strip() for s in line.split("=", 1))
+        where = "raw"
+        if rx.startswith("final:"):
+            where, rx = "final", rx[len("final:"):]
+        try:
+            out.append((name, where, re.compile(rx, re.IGNORECASE)))
+        except re.error as e:
+            print(f"[!] Speech Lab: плохое выражение для «{name}»: {e}")
+    return out
+
+
+# ============================================================
+# Паузы и громкость
+# ============================================================
+def _voice_mask(audio: np.ndarray, sr: int):
+    """Громкость по кадрам 20 мс и маска «говорит / молчит».
+    Порог — тот же, что у нарезки Говоруна: от шума комнаты вверх."""
+    frame = int(sr * FRAME_MS / 1000)
+    n = audio.size // frame
+    if n == 0:
+        return np.zeros(0), np.zeros(0, dtype=bool), frame
+    frames = audio[: n * frame].reshape(n, frame).astype(np.float64)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    floor = float(np.quantile(rms, 0.05))
+    top   = float(np.quantile(rms, 0.90))
+    if top <= floor * 2:
+        voiced = np.ones(n, dtype=bool)
+    else:
+        voiced = rms >= floor + (top - floor) * 0.12
+    return rms, voiced, frame
+
+
+def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
+    """Отрезки подряд идущих True: [(начало, конец)) в кадрах."""
+    runs, start = [], None
+    for i, v in enumerate(mask):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            runs.append((start, i))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask)))
+    return runs
+
+
+# ============================================================
+# Высота голоса
+# ============================================================
+def _pitch(audio: np.ndarray, sr: int):
+    """(время, Гц) только для звонких кадров, шаг 10 мс. None — нет parselmouth."""
+    try:
+        import parselmouth
+    except ImportError:
+        return None
+    snd = parselmouth.Sound(audio.astype(np.float64), sampling_frequency=sr)
+    p = snd.to_pitch(time_step=0.01, pitch_floor=60.0, pitch_ceiling=400.0)
+    f0 = p.selected_array["frequency"]
+    t  = p.xs()
+    keep = f0 > 0
+    return t[keep], f0[keep]
+
+
+def _st(f: np.ndarray, ref: float) -> np.ndarray:
+    return 12.0 * np.log2(f / ref)
+
+
+# ============================================================
+# Подсчёт
+# ============================================================
+def _words(text: str) -> list[str]:
+    return [w.lower() for w in _WORD.findall(text)]
+
+
+def _segment_at(segments: list[dict], t: float) -> int | None:
+    for i, s in enumerate(segments):
+        if s["start"] <= t <= s["end"]:
+            return i
+    return None
+
+
+def _ctx(segments: list[dict], t: float, before: bool = True) -> str:
+    """Текст куска, в котором (или рядом с которым) лежит момент t."""
+    i = _segment_at(segments, t)
+    if i is None:
+        cands = [k for k, s in enumerate(segments)
+                 if (s["end"] <= t if before else s["start"] >= t)]
+        if not cands:
+            return ""
+        i = cands[-1] if before else cands[0]
+    return segments[i]["text"]
+
+
+def _around(segments: list[dict], t: float, n: int = 8) -> tuple[str, str]:
+    """Слова до и после момента t. Время слов модель не отдаёт, поэтому место
+    внутри куска оцениваем пропорционально: середина куска — середина текста."""
+    i = _segment_at(segments, t)
+    if i is None:
+        return _ctx(segments, t, True)[-80:], _ctx(segments, t, False)[:80]
+    s = segments[i]
+    w = s["text"].split()
+    d = max(s["end"] - s["start"], 1e-6)
+    k = int(round(len(w) * (t - s["start"]) / d))
+    return " ".join(w[max(0, k - n):k]), " ".join(w[k:k + n])
+
+
+def compute(audio: np.ndarray, sr: int, segments: list[dict],
+            raw_text: str, final_text: str) -> tuple[dict, dict]:
+    """Все цифры по одной диктовке. Возвращает (метрики, выбросы)."""
+    m: dict = {}
+    ev: dict = {}
+    dur = audio.size / sr
+    m["duration_s"] = round(dur, 2)
+
+    # --- Паузы ---
+    rms, voiced, frame = _voice_mask(audio, sr)
+    fsec = frame / sr
+    vruns = _runs(voiced)
+    if vruns:
+        first, last = vruns[0][0], vruns[-1][1]
+        active = (last - first) * fsec
+        speech = float(voiced[first:last].sum()) * fsec
+        gaps = [((b0 - a1) * fsec, a1 * fsec)                 # (длина, начало)
+                for (a0, a1), (b0, b1) in zip(vruns, vruns[1:])]
+    else:
+        active = speech = 0.0
+        gaps = []
+    m["active_s"] = round(active, 2)
+    m["speech_s"] = round(speech, 2)
+    m["speech_share"] = round(speech / active, 3) if active else None
+    mins = active / 60 if active else 0
+    short = [g for g in gaps if g[0] >= PAUSE_SHORT_SEC]
+    long_ = [g for g in gaps if g[0] >= PAUSE_LONG_SEC]
+    m["pauses_05_per_min"] = round(len(short) / mins, 2) if mins else None
+    m["pauses_2_per_min"]  = round(len(long_) / mins, 2) if mins else None
+    m["longest_pause_s"]   = round(max((g[0] for g in gaps), default=0.0), 2)
+    ev["longest_pauses"] = [
+        dict(zip(("at_s", "length_s", "before", "after"),
+                 (round(s, 2), round(l, 2), *_around(segments, s + l / 2))))
+        for l, s in sorted(short, reverse=True)[:3]
+    ]
+
+    # --- Громкость: разброс по звучащим кадрам ---
+    if voiced.any():
+        db = 20 * np.log10(rms[voiced] + 1e-9)
+        m["loudness_range_db"] = round(float(np.quantile(db, 0.95) - np.quantile(db, 0.05)), 1)
+    else:
+        m["loudness_range_db"] = None
+
+    # --- Темп ---
+    words = _words(raw_text)
+    m["words"] = len(words)
+    m["wpm"] = round(len(words) / mins, 1) if mins else None
+    m["wpm_speech"] = round(len(words) / (speech / 60), 1) if speech else None
+    syl = len(_VOWELS.findall(raw_text))
+    m["syllables_per_s"] = round(syl / speech, 2) if speech else None
+
+    seg_rates = []
+    for i, s in enumerate(segments):
+        n = len(_words(s["text"]))
+        d = s["end"] - s["start"]
+        if d >= SEG_MIN_SEC and n >= SEG_MIN_WORDS:
+            seg_rates.append((n / d * 60, i))
+    if seg_rates:
+        hi = max(seg_rates); lo = min(seg_rates)
+        m["segment_wpm_max"] = round(hi[0], 1)
+        m["segment_wpm_min"] = round(lo[0], 1)
+        for key, (rate, i) in (("fastest_segment", hi), ("slowest_segment", lo)):
+            s = segments[i]
+            ev[key] = {"start_s": s["start"], "end_s": s["end"],
+                       "wpm": round(rate, 1), "text": s["text"]}
+    else:
+        m["segment_wpm_max"] = m["segment_wpm_min"] = None
+
+    # --- Повторы слов подряд: «я я», «в том в том» ---
+    reps = []
+    for k in (1, 2):
+        for i in range(len(words) - 2 * k + 1):
+            a, b = words[i:i + k], words[i + k:i + 2 * k]
+            if a == b and not (k == 1 and a[0] in {"так", "да", "нет", "ну"}):
+                reps.append(" ".join(a + b))
+    m["repeats"] = len(reps)
+    ev["repeats"] = reps[:20]
+
+    # --- Паразиты ---
+    counts = {}
+    for name, where, rx in load_fillers():
+        text = final_text if where == "final" else raw_text.lower()
+        n = len(rx.findall(text))
+        if n:
+            counts[name] = n
+    m["fillers_total"] = sum(v for k, v in counts.items()
+                             if not k.startswith("вот. "))   # «вот.» уже внутри «вот»
+    m["fillers_per_1000"] = (round(1000 * m["fillers_total"] / len(words), 1)
+                             if words else None)
+    m["fillers"] = counts
+
+    # --- Высота голоса ---
+    pt = _pitch(audio, sr) if speech else None
+    if pt is None or pt[1].size < 50:
+        for k in ("pitch_median_hz", "pitch_range_st", "pitch_sd_st",
+                  "monotone_pct", "lively_pct"):
+            m[k] = None
+    else:
+        t, f0 = pt
+        med = float(np.median(f0))
+        st = _st(f0, med)
+        p5, p95 = np.quantile(f0, [0.05, 0.95])
+        m["pitch_median_hz"] = round(med, 1)
+        m["pitch_range_st"] = round(float(12 * np.log2(p95 / p5)), 1)
+        m["pitch_sd_st"] = round(float(np.std(st)), 2)
+        mono = live = total = 0
+        w0 = 0.0
+        while w0 < dur:
+            sel = (t >= w0) & (t < w0 + PITCH_WIN_SEC)
+            if sel.sum() >= 100:              # хотя бы секунда звонкой речи
+                sd = float(np.std(st[sel]))
+                total += 1
+                mono += sd < MONOTONE_ST
+                live += sd >= LIVELY_ST
+            w0 += PITCH_WIN_SEC
+        m["monotone_pct"] = round(100 * mono / total) if total else None
+        m["lively_pct"]   = round(100 * live / total) if total else None
+        # Пик и провал: сглаживаем по полсекунды, чтобы не ловить срывы трекера
+        if f0.size >= 50:
+            k = 50
+            smooth = np.convolve(st, np.ones(k) / k, mode="valid")
+            for key, idx in (("pitch_peak", int(np.argmax(smooth))),
+                             ("pitch_low", int(np.argmin(smooth)))):
+                at = float(t[idx + k // 2])
+                ev[key] = {"at_s": round(at, 2),
+                           "hz": round(float(med * 2 ** (smooth[idx] / 12)), 1),
+                           "st_from_median": round(float(smooth[idx]), 1),
+                           "text": _ctx(segments, at)}
+    return m, ev
+
+
+# ============================================================
+# Сохранение
+# ============================================================
+LOG_FIELDS = [
+    "datetime", "session", "duration_s", "active_s", "speech_s", "speech_share",
+    "words", "wpm", "wpm_speech", "syllables_per_s",
+    "segment_wpm_max", "segment_wpm_min",
+    "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s",
+    "pitch_median_hz", "pitch_range_st", "pitch_sd_st",
+    "monotone_pct", "lively_pct", "loudness_range_db",
+    "repeats", "fillers_total", "fillers_per_1000", "fillers",
+    "engine", "pasted",
+]
+
+
+def _write_audio(path_noext: Path, audio: np.ndarray, sr: int) -> Path:
+    """Opus в OGG; если soundfile нет или не умеет — обычный WAV."""
+    try:
+        import soundfile as sf
+        p = path_noext.with_suffix(".ogg")
+        sf.write(str(p), audio, sr, format="OGG", subtype="OPUS")
+        return p
+    except Exception:
+        import wave
+        p = path_noext.with_suffix(".wav")
+        pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
+        with wave.open(str(p), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+            w.writeframes(pcm.tobytes())
+        return p
+
+
+def _append_log(row: dict) -> None:
+    LAB_DIR.mkdir(parents=True, exist_ok=True)
+    new = not LOG_PATH.exists()
+    # utf-8-sig — чтобы Excel открыл кириллицу без плясок
+    with LOG_PATH.open("a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=LOG_FIELDS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow(row)
+
+
+def save_session(audio: np.ndarray, sr: int, segments: list[dict],
+                 raw_text: str, final_text: str,
+                 engine: str = "", pasted: bool = True,
+                 keep_days: float = 30) -> Path | None:
+    """Главная точка входа. Вызывать в фоновом потоке после вставки текста."""
+    try:
+        now = datetime.now()
+        d = SESSIONS_DIR / now.strftime("%Y-%m-%d") / now.strftime("%H-%M-%S")
+        d.mkdir(parents=True, exist_ok=True)
+        _write_audio(d / "audio", audio, sr)
+        (d / "raw.txt").write_text(raw_text, encoding="utf-8")
+        (d / "final.txt").write_text(final_text, encoding="utf-8")
+        (d / "segments.json").write_text(
+            json.dumps(segments, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        m, ev = compute(audio, sr, segments, raw_text, final_text)
+        (d / "metrics.json").write_text(
+            json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+        (d / "events.json").write_text(
+            json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        row = dict(m)
+        row["datetime"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        row["session"] = f"{d.parent.name}/{d.name}"
+        row["fillers"] = json.dumps(m["fillers"], ensure_ascii=False)
+        row["engine"], row["pasted"] = engine, int(pasted)
+        _append_log(row)
+        print(f"🔬 Speech Lab: {m['words']} сл., {m['wpm']} сл/мин, "
+              f"паузы ≥2 с: {m['pauses_2_per_min']}/мин, "
+              f"паразиты: {m['fillers_total']} → {d}")
+        cleanup(keep_days)
+        return d
+    except Exception as e:
+        print(f"[!] Speech Lab: не удалось сохранить сессию: {e}")
+        return None
+
+
+def cleanup(keep_days: float) -> int:
+    """Удалить папки дней старше keep_days. Журнал не трогаем. 0 — хранить всё."""
+    if keep_days <= 0 or not SESSIONS_DIR.exists():
+        return 0
+    border = (datetime.now() - timedelta(days=keep_days)).date()
+    removed = 0
+    for day in SESSIONS_DIR.iterdir():
+        try:
+            if day.is_dir() and datetime.strptime(day.name, "%Y-%m-%d").date() < border:
+                shutil.rmtree(day, ignore_errors=True)
+                removed += 1
+        except ValueError:
+            continue
+    return removed
+
+
+# ============================================================
+# Запуск отдельно
+# ============================================================
+def _load_audio(path: Path) -> tuple[np.ndarray, int]:
+    import soundfile as sf
+    audio, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    return audio, sr
+
+
+def _rebuild() -> None:
+    """Пересчитать метрики всех сохранённых сессий и собрать журнал заново."""
+    if not SESSIONS_DIR.exists():
+        print("Сессий нет.")
+        return
+    if LOG_PATH.exists():
+        LOG_PATH.replace(LOG_PATH.with_suffix(".csv.bak"))
+    n = 0
+    for d in sorted(p for p in SESSIONS_DIR.glob("*/*") if p.is_dir()):
+        audio_p = next(iter(sorted(d.glob("audio.*"))), None)
+        if not audio_p:
+            continue
+        audio, sr = _load_audio(audio_p)
+        segs = json.loads((d / "segments.json").read_text(encoding="utf-8"))
+        raw = (d / "raw.txt").read_text(encoding="utf-8")
+        fin = (d / "final.txt").read_text(encoding="utf-8")
+        m, ev = compute(audio, sr, segs, raw, fin)
+        (d / "metrics.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
+        (d / "events.json").write_text(json.dumps(ev, ensure_ascii=False, indent=1), encoding="utf-8")
+        row = dict(m)
+        row["datetime"] = f"{d.parent.name} {d.name.replace('-', ':')}"
+        row["session"] = f"{d.parent.name}/{d.name}"
+        row["fillers"] = json.dumps(m["fillers"], ensure_ascii=False)
+        _append_log(row)
+        n += 1
+    print(f"Пересчитано сессий: {n}. Журнал: {LOG_PATH}")
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Speech Lab для Говоруна")
+    ap.add_argument("--analyze", type=Path, help="аудиофайл: посчитать цифры")
+    ap.add_argument("--text", type=Path, help="текст к нему (необязательно)")
+    ap.add_argument("--rebuild", action="store_true", help="пересчитать все сессии")
+    a = ap.parse_args()
+    if a.rebuild:
+        _rebuild()
+    elif a.analyze:
+        audio, sr = _load_audio(a.analyze)
+        text = a.text.read_text(encoding="utf-8") if a.text else ""
+        segs = [{"start": 0.0, "end": round(audio.size / sr, 2), "text": text}]
+        m, ev = compute(audio, sr, segs, text, text)
+        print(json.dumps({"metrics": m, "events": ev}, ensure_ascii=False, indent=1))
+    else:
+        ap.print_help()

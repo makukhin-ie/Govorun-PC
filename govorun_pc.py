@@ -151,6 +151,12 @@ NUM_THREADS = max(2, min(8, _cpu - 2))
 USE_PUNCT: bool       = True   # пишется в config.json
 CONVERT_NUMBERS: bool = True   # числительные словами → цифрами
 
+# Speech Lab: сохранять звук, сырой текст и метрики каждой диктовки
+# в ~/.govorun/speech/ — для тренировки речи. Включается в трее.
+# Папки сессий старше SPEECH_LAB_DAYS дней удаляются, журнал остаётся.
+SPEECH_LAB: bool        = False
+SPEECH_LAB_DAYS: float  = 30.0
+
 # Через сколько минут простоя выгружать модели из памяти.
 # Программа висит в трее весь день, а веса занимают около двух гигабайт —
 # при загруженной оперативке это заметно. Загрузка обратно начинается
@@ -188,7 +194,7 @@ def engine_label(engine: str, model: str) -> str:
 def load_config() -> None:
     """Читает config.json. Отсутствие файла — не ошибка, просто дефолты."""
     global HOTKEY, INPUT_DEVICE, USE_PUNCT, CONVERT_NUMBERS, ENGINE, V3_MODEL
-    global IDLE_UNLOAD_MIN
+    global IDLE_UNLOAD_MIN, SPEECH_LAB, SPEECH_LAB_DAYS
     if not CONFIG_PATH.exists():
         return
     try:
@@ -205,6 +211,11 @@ def load_config() -> None:
     try:
         IDLE_UNLOAD_MIN = max(0.0, float(data.get("idle_unload_min",
                                                   IDLE_UNLOAD_MIN)))
+    except (TypeError, ValueError):
+        pass
+    SPEECH_LAB = bool(data.get("speech_lab", SPEECH_LAB))
+    try:
+        SPEECH_LAB_DAYS = max(0.0, float(data.get("speech_lab_days", SPEECH_LAB_DAYS)))
     except (TypeError, ValueError):
         pass
 
@@ -243,6 +254,8 @@ def save_config() -> None:
                     "engine": ENGINE,
                     "v3_model": V3_MODEL,
                     "idle_unload_min": IDLE_UNLOAD_MIN,
+                    "speech_lab": SPEECH_LAB,
+                    "speech_lab_days": SPEECH_LAB_DAYS,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -590,9 +603,15 @@ def _recognize_one(rec, audio: np.ndarray) -> str:
 
 
 def split_audio(audio: np.ndarray, sr: int = SAMPLE_RATE) -> list[np.ndarray]:
+    """Куски записи по паузам — см. split_audio_bounds."""
+    return [audio[a:b] for a, b in split_audio_bounds(audio, sr)]
+
+
+def split_audio_bounds(audio: np.ndarray, sr: int = SAMPLE_RATE) -> list[tuple[int, int]]:
     """
     Режет запись на куски не длиннее MAX_CHUNK_SEC, стараясь ставить границы
-    в паузах между фразами.
+    в паузах между фразами. Возвращает границы кусков в отсчётах [начало, конец):
+    по ним Speech Lab знает, в какой секунде прозвучал каждый кусок текста.
 
     Порог тишины подбирается под конкретную запись: берём тихие 15% кадров
     как оценку шума помещения и поднимаемся над ней. Так работает и в тишине,
@@ -600,12 +619,12 @@ def split_audio(audio: np.ndarray, sr: int = SAMPLE_RATE) -> list[np.ndarray]:
     """
     total_sec = audio.size / sr
     if total_sec <= MAX_CHUNK_SEC:
-        return [audio]
+        return [(0, audio.size)]
 
     frame = int(sr * FRAME_MS / 1000)
     n_frames = audio.size // frame
     if n_frames == 0:
-        return [audio]
+        return [(0, audio.size)]
 
     frames = audio[: n_frames * frame].reshape(n_frames, frame)
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
@@ -641,12 +660,12 @@ def split_audio(audio: np.ndarray, sr: int = SAMPLE_RATE) -> list[np.ndarray]:
     max_len = int(MAX_CHUNK_SEC * sr)
     min_len = int(MIN_CHUNK_SEC * sr)
 
-    chunks: list[np.ndarray] = []
+    chunks: list[tuple[int, int]] = []
     start = 0
     while start < audio.size:
         limit = start + max_len
         if limit >= audio.size:
-            chunks.append(audio[start:])
+            chunks.append((start, audio.size))
             break
         # Самая поздняя пауза, которая ещё помещается в лимит
         candidates = [c for c in cuts if start + min_len < c <= limit]
@@ -664,19 +683,19 @@ def split_audio(audio: np.ndarray, sr: int = SAMPLE_RATE) -> list[np.ndarray]:
                     if f_hi > f_lo else limit)
             if end <= start:
                 end = limit
-        chunks.append(audio[start:end])
+        chunks.append((start, end))
         start = end
 
     # Хвостовой огрызок приклеиваем к предыдущему куску, чтобы не гонять
     # модель ради полутора секунд и не рвать фразу посередине
-    merged: list[np.ndarray] = []
-    for c in chunks:
-        if merged and c.size < min_len and merged[-1].size + c.size <= max_len * 1.3:
-            merged[-1] = np.concatenate([merged[-1], c])
+    merged: list[tuple[int, int]] = []
+    for a, b in chunks:
+        if merged and b - a < min_len and b - merged[-1][0] <= max_len * 1.3:
+            merged[-1] = (merged[-1][0], b)
         else:
-            merged.append(c)
+            merged.append((a, b))
 
-    return [c for c in merged if c.size >= int(MIN_DURATION_SEC * sr)]
+    return [(a, b) for a, b in merged if b - a >= int(MIN_DURATION_SEC * sr)]
 
 
 def recognize(
@@ -685,28 +704,36 @@ def recognize(
     on_progress=None,
 ) -> str:
     """Распознать запись целиком, при необходимости разбив её на куски."""
+    segs = recognize_segments(rec, audio, on_progress)
+    return " ".join(s["text"] for s in segs).strip()
+
+
+def recognize_segments(rec, audio: np.ndarray, on_progress=None) -> list[dict]:
+    """То же, что recognize, но с границами кусков: [{start, end, text}] в секундах."""
     if audio.size / SAMPLE_RATE < MIN_DURATION_SEC:
-        return ""
+        return []
 
-    chunks = split_audio(audio)
-    if len(chunks) > 1:
-        print(f"✂️  Запись нарезана на {len(chunks)} фрагм. по паузам")
+    bounds = split_audio_bounds(audio)
+    if len(bounds) > 1:
+        print(f"✂️  Запись нарезана на {len(bounds)} фрагм. по паузам")
 
-    parts: list[str] = []
-    for i, chunk in enumerate(chunks, 1):
+    segs: list[dict] = []
+    for i, (a, b) in enumerate(bounds, 1):
         if on_progress:
-            on_progress(i, len(chunks))
+            on_progress(i, len(bounds))
         try:
-            piece = _recognize_one(rec, chunk)
+            piece = _recognize_one(rec, audio[a:b])
         except Exception as e:
-            print(f"[!] Фрагмент {i}/{len(chunks)} не распознан: {e}")
+            print(f"[!] Фрагмент {i}/{len(bounds)} не распознан: {e}")
             continue
         if piece:
-            parts.append(piece)
-            if len(chunks) > 1:
-                print(f"   [{i}/{len(chunks)}] {piece}")
+            segs.append({"start": round(a / SAMPLE_RATE, 2),
+                         "end": round(b / SAMPLE_RATE, 2),
+                         "text": piece})
+            if len(bounds) > 1:
+                print(f"   [{i}/{len(bounds)}] {piece}")
 
-    return " ".join(parts).strip()
+    return segs
 
 
 # ============================================================
@@ -1162,6 +1189,20 @@ class Controller:
         self._paste_result = paste
         threading.Thread(target=self._process, daemon=True).start()
 
+    def _speech_lab(self, audio, segs, raw_text, text, pasted) -> None:
+        """Сохранить диктовку и посчитать метрики — в фоне, вставку не задерживает."""
+        def work() -> None:
+            try:
+                import speech_lab
+            except Exception as e:
+                print(f"[!] Speech Lab не загрузился: {e}")
+                return
+            speech_lab.save_session(
+                audio, SAMPLE_RATE, segs, raw_text, text,
+                engine=engine_label(ENGINE, V3_MODEL), pasted=pasted,
+                keep_days=SPEECH_LAB_DAYS)
+        threading.Thread(target=work, daemon=True).start()
+
     def _process(self) -> None:
         paste = self._paste_result
         self._paste_result = True          # следующая запись — обычная
@@ -1177,10 +1218,14 @@ class Controller:
                 self.on_progress(i, total)
 
         try:
-            text = recognize(self.ensure_engine(), audio, on_progress=progress)
+            segs = recognize_segments(self.ensure_engine(), audio, on_progress=progress)
         except Exception as e:
             print(f"[!] Ошибка распознавания: {e}")
-            text = ""
+            segs = []
+        # Сырой текст модели — до чисел, пунктуации и замен. Нужен Speech Lab:
+        # видно, что модель реально услышала
+        raw_text = " ".join(s["text"] for s in segs).strip()
+        text = raw_text
 
         self.on_progress(0, 0)
 
@@ -1195,6 +1240,8 @@ class Controller:
             text = apply_replacements(text)
             # Сохраняем ДО вставки — тогда даже падение на вставке не съест текст
             save_fallback(text)
+            if SPEECH_LAB:
+                self._speech_lab(audio, segs, raw_text, text, paste)
             print(f"📝 {text}")
             if not paste:
                 # Вставку отменили — но текст всё равно кладём в буфер,
@@ -1666,9 +1713,36 @@ class TrayApp:
             self._icon.stop()
         self.root.after(0, self.root.quit)
 
+    def _toggle_speech_lab(self) -> None:
+        global SPEECH_LAB
+        SPEECH_LAB = not SPEECH_LAB
+        save_config()
+        state = "включена" if SPEECH_LAB else "выключена"
+        print(f"🔬 Speech Lab {state}. Папка: {Path.home() / '.govorun' / 'speech'}")
+        self.root.after(0, lambda: self.overlay.notice(
+            f"Тренировка речи {state}",
+            "Записи и метрики — в ~/.govorun/speech" if SPEECH_LAB
+            else "Новые диктовки не сохраняются"))
+
+    def _open_speech_folder(self) -> None:
+        folder = Path.home() / ".govorun" / "speech"
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(folder)            # Windows
+        except AttributeError:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as e:
+            print(f"[!] Не удалось открыть папку: {e}")
+
     def run(self) -> None:
         menu = pystray.Menu(
             pystray.MenuItem("Настройки", lambda icon, item: self._open_settings()),
+            pystray.MenuItem("Тренировка речи: сохранять записи",
+                             lambda icon, item: self._toggle_speech_lab(),
+                             checked=lambda item: SPEECH_LAB),
+            pystray.MenuItem("Открыть папку записей",
+                             lambda icon, item: self._open_speech_folder()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Выход",     lambda icon, item: self._quit()),
         )
@@ -1762,6 +1836,16 @@ def main() -> None:
         load_punct_model()
 
     load_replacements()
+
+    if SPEECH_LAB:
+        print(f"🔬 Speech Lab включён: ~/.govorun/speech, хранение {SPEECH_LAB_DAYS:g} дн.")
+        def _lab_cleanup() -> None:
+            try:
+                import speech_lab
+                speech_lab.cleanup(SPEECH_LAB_DAYS)
+            except Exception as e:
+                print(f"[!] Speech Lab: {e}")
+        threading.Thread(target=_lab_cleanup, daemon=True).start()
 
     rec  = load_recognizer()
     ctrl = Controller(rec)

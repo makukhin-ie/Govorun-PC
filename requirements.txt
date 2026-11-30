@@ -16,3 +16,8 @@ onnx-asr[cpu,hub]>=0.12
 # download_models.py. Оставлен, чтобы программа запускалась даже когда
 # до Hugging Face не достучаться.
 sherpa-onnx>=1.10.0
+
+# Speech Lab (тренировка речи, включается в трее). Без них Говорун работает:
+# без soundfile звук пишется в WAV, без parselmouth не считается высота голоса.
+soundfile>=0.12
+praat-parselmouth>=0.4
