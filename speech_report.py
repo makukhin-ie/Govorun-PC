@@ -39,6 +39,11 @@ PORT          = 47822
 
 ROLL = 7   # окно скользящей медианы, диктовок
 
+# Короткие диктовки («ок, отправь») шумят в темпе и голосе: на графиках
+# их нет, в таблице разбора — есть.
+MIN_WORDS    = 25
+MIN_SPEECH_S = 10.0
+
 # Ориентиры. Только то, что подтверждено источником; ссылки — в отчёте.
 REF = {
     # Ананьева А. Д. Вариативность темпа речи при чтении // Фонетический
@@ -53,6 +58,11 @@ REF = {
     "ru_mean": 5.31,
     # Leung et al., J. of Voice 36(3), 2022: средняя высота в разговоре
     "f0_male": (115, 21), "f0_female": (199, 28),
+    # Lennes M., Toivola M. Pitch distributions in a very large corpus of
+    # spontaneous Finnish speech // Interspeech 2023, табл. 1: медиана
+    # индивидуальных SD высоты — 2,7 полутона и у мужчин, и у женщин;
+    # выводы: удобный диапазон — примерно от −5 до +10 полутонов от моды
+    "f0_sd_st": 2.7, "comfort_st": (-5, 10),
 }
 
 
@@ -126,6 +136,26 @@ def num(r: dict, k: str) -> float | None:
         return None
 
 
+def is_full(r: dict) -> bool:
+    w, sp = num(r, "words"), num(r, "speech_s")
+    return (w or 0) >= MIN_WORDS and (sp or 0) >= MIN_SPEECH_S
+
+
+def pct_of(r: dict, k: str, base: str) -> float | None:
+    a, b = num(r, k), num(r, base)
+    return (a / b - 1) * 100 if a is not None and b else None
+
+
+def pitch_side(r: dict, side: str) -> float | None:
+    """Полутоны вниз (down) или вверх (up) от средней высоты."""
+    v = num(r, f"pitch_{side}_st")
+    if v is not None:
+        return v
+    import math
+    f, m = num(r, "pitch_p5_hz" if side == "down" else "pitch_p95_hz"), num(r, "pitch_median_hz")
+    return 12 * math.log2(f / m) if f and m else None
+
+
 def ts(r: dict) -> datetime | None:
     try:
         return datetime.strptime((r.get("datetime") or "")[:19], "%Y-%m-%d %H:%M:%S")
@@ -185,12 +215,21 @@ def _frame(rows, lo, hi, unit):
     if unit:
         out.append(f'<text class="ax" x="{PL+4}" y="{PT-4}">{html.escape(unit)}</text>')
     last_day, last_x = None, -999.0
+    one_day = len({(r.get("datetime") or "")[:10] for r in rows}) == 1
     for i, r in enumerate(rows):
-        day = (r.get("datetime") or "")[:10]
-        if day != last_day and x(i) - last_x > 46:
-            out.append(f'<text class="ax" x="{x(i):.1f}" y="{H-8}" text-anchor="middle">{day[8:10]}.{day[5:7]}</text>')
+        dt = r.get("datetime") or ""
+        day = dt[:10]
+        if one_day:
+            label = dt[11:16] if x(i) - last_x > 40 else None
+        else:
+            label = f"{day[8:10]}.{day[5:7]}" if day != last_day and x(i) - last_x > 46 else None
+        if label:
+            out.append(f'<text class="ax" x="{x(i):.1f}" y="{H-8}" text-anchor="middle">{label}</text>')
             last_x = x(i)
         last_day = day
+    if one_day and rows:
+        d = (rows[0].get("datetime") or "")[:10]
+        out.append(f'<text class="ax" x="{W-PR}" y="{PT-4}" text-anchor="end">{d[8:10]}.{d[5:7]}.{d[:4]}</text>')
     return out, x, y
 
 
@@ -210,7 +249,8 @@ def _bounds(vals, extra=()):
 
 def chart(rows: list[dict], series: list[dict], unit: str = "",
           ref: tuple[float, float, str] | None = None,
-          corridor: bool = True, mean_line: bool = False) -> str:
+          corridor: bool = True, mean_line: bool = False,
+          ref_line: tuple[float, str] | None = None) -> str:
     """Точки по диктовкам, вертикальные полоски «от и до» внутри диктовки,
     скользящая медиана, свой коридор и необязательная полоса-ориентир."""
     if not rows:
@@ -221,7 +261,7 @@ def chart(rows: list[dict], series: list[dict], unit: str = "",
             for k in (s["key"], s.get("lo"), s.get("hi")):
                 if k:
                     vals.append(num(r, k))
-    b = _bounds(vals, ref[:2] if ref else ())
+    b = _bounds(vals, (ref[:2] if ref else ()) + ((ref_line[0],) if ref_line else ()))
     if b is None or all(v is None for v in vals):
         return '<p class="empty">Пока нет значений — появятся со следующих диктовок.</p>'
     lo, hi = b
@@ -230,6 +270,10 @@ def chart(rows: list[dict], series: list[dict], unit: str = "",
     if ref:
         out.append(f'<rect class="ref" x="{PL}" width="{W-PL-PR}" y="{y(ref[1]):.1f}" height="{max(1, y(ref[0])-y(ref[1])):.1f}"/>')
         legend.append(f'<span class="lg ref"><i></i>{html.escape(ref[2])}</span>')
+    if ref_line:
+        yy = y(ref_line[0])
+        out.append(f'<line class="refline" x1="{PL}" x2="{W-PR}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
+        legend.append(f'<span class="lg refline"><i></i>{html.escape(ref_line[1])}</span>')
     main = [v for v in (num(r, series[0]["key"]) for r in rows) if v is not None]
     if corridor and len(main) >= 4:
         q1, q3 = quartiles(main)
@@ -262,6 +306,38 @@ def chart(rows: list[dict], series: list[dict], unit: str = "",
         legend.append(f'<span class="lg {cls}"><i></i>{html.escape(s["label"])}</span>')
     if len(rows) >= 3:
         legend.append(f'<span class="lg line"><i></i>линия — медиана последних {ROLL} диктовок</span>')
+    out.append("</svg>")
+    return "".join(out) + f'<div class="legend">{"".join(legend)}</div>'
+
+
+def spread(rows: list[dict], lo_of, hi_of, unit: str, label: str, tip_of,
+           ref: tuple[float, float, str] | None = None) -> str:
+    """Полоска на диктовку от lo до hi вокруг нуля (своя середина)."""
+    rows = [r for r in rows if lo_of(r) is not None and hi_of(r) is not None]
+    if not rows:
+        return '<p class="empty">Пока нет значений — появятся со следующих диктовок.</p>'
+    los, his = [lo_of(r) for r in rows], [hi_of(r) for r in rows]
+    lo, hi = _bounds(los + his, (0,) + (ref[:2] if ref else ()))
+    out, x, y = _frame(rows, lo, hi, unit)
+    legend = []
+    if ref:
+        out.append(f'<rect class="ref" x="{PL}" width="{W-PL-PR}" y="{y(ref[1]):.1f}" height="{max(1, y(ref[0])-y(ref[1])):.1f}"/>')
+        legend.append(f'<span class="lg ref"><i></i>{html.escape(ref[2])}</span>')
+    out.append(f'<line class="zero" x1="{PL}" x2="{W-PR}" y1="{y(0):.1f}" y2="{y(0):.1f}"/>')
+    for i, r in enumerate(rows):
+        a, b = los[i], his[i]
+        tip = f'{(r.get("datetime") or "")[:16]} · {tip_of(r)}'
+        out.append(f'<line class="whisk s1 thick" x1="{x(i):.1f}" x2="{x(i):.1f}" y1="{y(a):.1f}" y2="{y(b):.1f}"><title>{html.escape(tip)}</title></line>')
+        for v in (a, b):
+            out.append(f'<circle class="dot s1" cx="{x(i):.1f}" cy="{y(v):.1f}" r="3.2"><title>{html.escape(tip)}</title></circle>')
+    legend.append(f'<span class="lg bar s1"><i></i>{html.escape(label)}</span>')
+    for vals in (los, his):
+        rm = rolling_median(vals)
+        pts = [f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(rm) if v is not None]
+        if len(pts) >= 2:
+            out.append(f'<polyline class="trend s1" points="{" ".join(pts)}"/>')
+    if len(rows) >= 3:
+        legend.append(f'<span class="lg line"><i></i>линии — медиана последних {ROLL} диктовок, снизу и сверху</span>')
     out.append("</svg>")
     return "".join(out) + f'<div class="legend">{"".join(legend)}</div>'
 
@@ -325,7 +401,8 @@ h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:30px 0 4px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 svg{width:100%;height:auto;display:block}
 .grid{stroke:var(--grid);stroke-width:1}.ax{fill:var(--mute);font-size:11px}
-.band{fill:var(--band)}.ref{fill:var(--ref)}.mean{stroke:var(--mean);stroke-width:1.5;stroke-dasharray:5 4}
+.band{fill:var(--band)}.ref{fill:var(--ref)}.zero{stroke:var(--mute);stroke-width:1}
+.refline{stroke:var(--refl);stroke-width:1.5;stroke-dasharray:6 4}.mean{stroke:var(--mean);stroke-width:1.5;stroke-dasharray:5 4}
 .dot{stroke:var(--card);stroke-width:1}.dot.s1{fill:var(--s1)}.dot.s2{fill:var(--s2)}
 .whisk{stroke-width:2.5;opacity:.4;stroke-linecap:round}.whisk.thick{stroke-width:9;opacity:.28}
 .whisk.s1{stroke:var(--s1)}.whisk.s2{stroke:var(--s2)}
@@ -337,6 +414,7 @@ svg{width:100%;height:auto;display:block}
 .lg.band i{background:var(--band);border-radius:2px}.lg.ref i{background:var(--ref);border-radius:2px;outline:1px solid var(--refl)}
 .lg.bar i{width:4px;height:12px;border-radius:2px;opacity:.5}.lg.bar.s1 i{background:var(--s1)}
 .lg.line i{width:14px;height:2px;border-radius:0;background:var(--mute);vertical-align:3px}
+.lg.refline i{width:14px;height:0;border-radius:0;border-top:2px dashed var(--refl);vertical-align:3px}
 .lg.mean i{width:14px;height:0;border-radius:0;border-top:2px dashed var(--mean);vertical-align:3px}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right}
 th:first-child,td:first-child{text-align:left}th{color:var(--mute);font-weight:500}
@@ -362,14 +440,16 @@ document.querySelectorAll('input[data-s]').forEach(cb => cb.addEventListener('ch
 
 
 def build_html(token: str | None = None) -> str:
-    rows = read_log()
+    all_rows = read_log()
+    rows = [r for r in all_rows if is_full(r)]       # для графиков
+    n_short = len(all_rows) - len(rows)
     done = reviewed()
-    n_pending = sum(1 for r in rows if r.get("session") not in done)
-    last_t = rows[-1].get("datetime", "")[:16] if rows else "—"
-    speech_min = sum(num(r, "speech_s") or 0 for r in rows) / 60
+    n_pending = sum(1 for r in all_rows if r.get("session") not in done)
+    last_t = all_rows[-1].get("datetime", "")[:16] if all_rows else "—"
+    speech_min = sum(num(r, "speech_s") or 0 for r in all_rows) / 60
 
     tiles = [
-        (str(len(rows)), "диктовок в журнале"),
+        (str(len(all_rows)), "диктовок в журнале"),
         (fmt(speech_min, 0) + " мин", "чистой речи, без пауз"),
         (fmt(period_mean(rows, "syllables_per_s"), 1), "слогов в секунду без пауз, среднее за 7 дней"),
         (fmt(period_mean(rows, "pauses_at_boundary_pct"), 0) + " %", "пауз на границе фразы, за 7 дней"),
@@ -396,10 +476,10 @@ def build_html(token: str | None = None) -> str:
         f"<tr><td>{html.escape(k)}</td><td>{v}</td><td>{fmt(1000*v/words_all,1)}</td><td>{agg7.get(k,0)}</td></tr>"
         for k, v in top) or '<tr><td colspan="4">Пока пусто</td></tr>'
 
-    last = rows[-40:][::-1]
+    last = all_rows[-40:][::-1]
     ltab = "".join(
         "<tr>"
-        f"<td>{html.escape((r.get('datetime') or '')[:16])}</td>"
+        f"<td>{html.escape((r.get('datetime') or '')[:16])}{'' if is_full(r) else ' <small>коротко</small>'}</td>"
         f"<td>{fmt(num(r,'duration_s'),0)}</td><td>{fmt(num(r,'words'),0)}</td>"
         f"<td>{fmt(num(r,'syllables_per_s'),1)}</td>"
         f"<td>{fmt(num(r,'pauses_at_boundary_pct'),0)}</td>"
@@ -416,7 +496,8 @@ def build_html(token: str | None = None) -> str:
 <main>
 <h1>Speech Lab</h1>
 <p class="sub">Диктовки Говоруна. Последняя диктовка: {html.escape(last_t)}.<br>
-Страница собрана: {datetime.now():%d.%m.%Y %H:%M}. Наведите на точку или полоску — появятся дата и значение.</p>
+Страница собрана: {datetime.now():%d.%m.%Y %H:%M}. Наведите на точку или полоску — появятся дата и значение.
+{f"<br>Коротких диктовок на графиках нет — меньше {MIN_WORDS} слов или {MIN_SPEECH_S:.0f} с речи, цифры по ним случайны. Таких сейчас: {n_short}. В таблице «Разбор» они есть с пометкой «коротко»." if n_short else ""}</p>
 <div class="tiles">{''.join(f'<div class="tile"><b>{v}</b><span>{l}</span></div>' for v, l in tiles)}</div>
 
 <h2>Темп без пауз</h2>
@@ -440,23 +521,24 @@ def build_html(token: str | None = None) -> str:
 ориентир — ваш собственный коридор.</p>
 <div class="card">{chart(rows, [dict(key='syllables_per_s_total', label='слогов в секунду с паузами')], 'слогов/с', ref=(REF['oral_total'][0], REF['oral_total'][1], 'устные интервью (Мороз, 2024)'))}</div>
 
-<h2>Вариативность темпа</h2>
-<p class="note">Насколько темп гуляет внутри диктовки: разброс скорости по 3-секундным окнам в процентах от средней.
-Чем меньше, тем ровнее и предсказуемее звучит речь. Слоги в окнах считаются по звуку — по ударам гласных.</p>
-{stats_line(rows, 'local_rate_cv_pct', 0, ' %')}
-<div class="card">{chart(rows, [dict(key='local_rate_cv_pct', label='разброс темпа, %')], '%')}</div>
+<h2>Размах темпа внутри диктовки</h2>
+<p class="note">Ноль — ваш обычный темп в этой диктовке (середина по 3-секундным окнам). Нижний край полоски —
+насколько медленнее вы говорили в самых медленных местах, верхний — насколько быстрее в самых быстрых
+(крайние 10 % окон с каждой стороны отрезаны). Длинная полоска — темп заметно меняется, короткая — идёт ровно.
+Сами места с текстом — в events.json диктовки (fastest_spot, slowest_spot).</p>
+{stats_line(rows, 'local_rate_cv_pct', 0, ' %', 'Разброс темпа (стандартное отклонение от среднего) в среднем')}
+<p class="refnote">Нормы, насколько темп должен меняться, я не нашёл. Ориентир — ваш собственный размах: если вы
+сознательно замедляете важное и ускоряете проходное, полоски станут длиннее.</p>
+<div class="card">{spread(rows, lambda r: pct_of(r, 'local_rate_p10', 'local_rate_p50'), lambda r: pct_of(r, 'local_rate_p90', 'local_rate_p50'), '% от своего темпа', 'от медленных мест до быстрых', lambda r: f"медленные места {fmt(pct_of(r,'local_rate_p10','local_rate_p50'),0)} %, быстрые +{fmt(pct_of(r,'local_rate_p90','local_rate_p50'),0)} %, середина {fmt(num(r,'local_rate_p50'),1)} слога/с, разброс {fmt(num(r,'local_rate_cv_pct'),0)} %")}</div>
 
-<h2>Выходы из своего темпа</h2>
-<p class="note">Доля времени, когда речь шла заметно быстрее или медленнее середины этой же диктовки — больше чем на четверть.
-Какие именно места были самыми быстрыми и медленными, с текстом, — в events.json диктовки.</p>
-<div class="card">{chart(rows, [dict(key='local_fast_pct', label='быстрее, %'), dict(key='local_slow_pct', label='медленнее, %')], '%', corridor=False)}</div>
-
-<h2>Паузы на месте</h2>
+<h2>Где стоят паузы</h2>
 <p class="note">Сколько пауз от 0,5 с стоит на границе фразы — там, где модель пунктуации поставила точку или запятую.
-Остальные стоят посреди фразы: обычно это поиск слова.</p>
+Остальные стоят внутри фразы.</p>
 {stats_line(rows, 'pauses_at_boundary_pct', 0, ' %')}
-<p class="refnote">Чем больше, тем лучше: пауза после законченной мысли помогает слушателю, пауза посреди фразы — нет.
-Готовой нормы в процентах я не нашёл, поэтому ориентир — ваш собственный рост.</p>
+<p class="refnote">Пауза внутри фразы бывает двух видов. Осознанная — перед важным словом, чтобы его ждали: она полезна.
+Поиск слова — когда мысль ещё не готова: её стоит убирать. Скрипт их не различает — он видит только знаки препинания.
+Поэтому это не оценка «чем больше, тем лучше», а подсказка, куда смотреть: самые длинные паузы со словами до и после —
+в events.json диктовки, там видно, какая из них какая.</p>
 <div class="card">{chart(rows, [dict(key='pauses_at_boundary_pct', label='на границе фразы, %')], '%')}</div>
 
 <h2>Сколько пауз</h2>
@@ -470,13 +552,27 @@ def build_html(token: str | None = None) -> str:
 где голос был 90 % времени (крайние 5 % сверху и снизу отрезаны — это срывы и, например, чих).</p>
 {stats_line(rows, 'pitch_median_hz', 0, ' Гц', 'Средняя высота')}{stats_line(rows, 'pitch_range_st', 1, ' полутона', 'Ширина диапазона в среднем')}
 <p class="refnote">Для ориентира: средняя высота в разговоре у мужчин {fm} Гц, обычно ±{fsd}; у женщин {ff} Гц, ±{ffsd}
-(Leung и др., 2022). Ширина диапазона в спонтанной речи — около 9 полутонов в этой мерке (пересчёт по Lennes и др., 2023).</p>
+(Leung и др., 2022). Ширина диапазона в спонтанной речи — около 9 полутонов в этой мерке: это мой пересчёт из разброса 2,7 полутона (Lennes, Toivola, 2023), если считать распределение близким к нормальному, — 2 × 1,645 × 2,7 ≈ 9.</p>
 <div class="card">{chart(rows, [dict(key='pitch_median_hz', lo='pitch_p5_hz', hi='pitch_p95_hz', thick=True, label='средняя высота, Гц', range_label='диапазон голоса в диктовке')], 'Гц', corridor=False)}</div>
 
-<h2>Живые и монотонные участки</h2>
-<p class="note">Каждая диктовка режется на окна по 10 секунд. В живом окне высота заметно ходит (разброс от 3 полутонов),
-в монотонном почти стоит на месте (меньше 1,5).</p>
-<div class="card">{stacked(rows, [('lively_pct', 'живо', 's1'), (None, 'обычно', 's3'), ('monotone_pct', 'монотонно', 's2')])}</div>
+<h2>Вниз и вверх от средней</h2>
+<p class="note">Тот же диапазон, но в полутонах от вашей средней высоты в этой диктовке: нижний край — насколько
+вы опускались, верхний — насколько поднимались (крайние 5 % снизу и сверху отрезаны). Ноль — средняя высота.</p>
+{stats_line(rows, 'pitch_down_st', 1, ' полутона', 'Вниз в среднем')}{stats_line(rows, 'pitch_up_st', 1, ' полутона', 'Вверх в среднем')}
+<p class="refnote">Зелёная полоса — где, по Lennes и Toivola (2023), голос обычно ходит в спонтанной речи: примерно
+от 5 полутонов ниже самой частой высоты до 10 выше. Вверх места больше, чем вниз, — это нормально. У них отсчёт
+от самой частой высоты, здесь — от средней, поэтому совпадение приблизительное.</p>
+<div class="card">{spread(rows, lambda r: pitch_side(r, 'down'), lambda r: pitch_side(r, 'up'), 'полутоны', 'от нижней границы до верхней', lambda r: f"вниз {fmt(pitch_side(r,'down'),1)}, вверх +{fmt(pitch_side(r,'up'),1)} полутона, средняя {fmt(num(r,'pitch_median_hz'),0)} Гц", ref=(REF['comfort_st'][0], REF['comfort_st'][1], 'обычная зона в спонтанной речи (Lennes, Toivola, 2023)'))}</div>
+
+<h2>Подвижность голоса</h2>
+<p class="note">Насколько ходит высота: стандартное отклонение в полутонах. Точка — диктовка целиком. Полоска — то же
+по 10-секундным кускам: нижний край — самые ровные куски, верхний — самые живые (крайние 10 % отрезаны).
+Чем выше, тем меньше монотонности.</p>
+{stats_line(rows, 'pitch_sd_st', 1, ' полутона')}
+<p class="refnote">Для ориентира: в большом корпусе спонтанной финской речи (больше 8 тысяч говорящих) у половины людей
+разброс высоты меньше 2,7 полутона, у половины — больше; одинаково у мужчин и у женщин (Lennes, Toivola, 2023).
+Высоту там мерили так же — Praat, в два прохода.</p>
+<div class="card">{chart(rows, [dict(key='pitch_sd_st', lo='pitch_win_sd_p10', hi='pitch_win_sd_p90', label='разброс высоты за диктовку, полутоны', range_label='по 10-секундным кускам: от ровных до живых')], 'полутоны', corridor=False, ref_line=(REF['f0_sd_st'], 'середина по говорящим — 2,7 (Lennes, Toivola, 2023)'))}</div>
 
 <h2>Слова-паразиты</h2>
 <p class="note">На 1000 слов, по словарю fillers.txt. Скрипт считает все совпадения — привычка это или живая речь, решаете вы.</p>
@@ -497,7 +593,7 @@ def build_html(token: str | None = None) -> str:
 <p class="src">Источники ориентиров: Ананьева А. Д. Вариативность темпа речи при чтении // Фонетический лицей, вып. 8, 2023 ·
 Мороз Г. А. Скорость русской речи на основе билингвальных и диалектных устных корпусов // Состав науки, 2024 (там же данные Степановой, 2011) ·
 Leung Y. et al. Speaking fundamental frequencies of adult speakers of Australian English… // Journal of Voice 36(3), 2022 ·
-Lennes M. et al. // Interspeech 2023.</p>
+Lennes M., Toivola M. Pitch distributions in a very large corpus of spontaneous Finnish speech // Interspeech 2023.</p>
 </main>"""
 
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">

@@ -469,6 +469,7 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         rates = np.array([r for r, _ in local])
         med = float(np.median(rates))
         m["local_rate_p10"], m["local_rate_p90"] = (round(float(x), 2) for x in np.quantile(rates, [0.1, 0.9]))
+        m["local_rate_p50"] = round(med, 2)
         m["local_rate_cv_pct"] = round(float(np.std(rates) / np.mean(rates) * 100))
         m["local_fast_pct"] = round(100 * float((rates > med * 1.25).mean()))
         m["local_slow_pct"] = round(100 * float((rates < med * 0.75).mean()))
@@ -481,7 +482,7 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         ev["fastest_spot"] = spot(*max(local))
         ev["slowest_spot"] = spot(*min(local))
     else:
-        for k in ("local_rate_p10", "local_rate_p90", "local_rate_cv_pct",
+        for k in ("local_rate_p10", "local_rate_p50", "local_rate_p90", "local_rate_cv_pct",
                   "local_fast_pct", "local_slow_pct"):
             m[k] = None
 
@@ -512,7 +513,8 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
     pt = _pitch(audio, sr) if speech else None
     if pt is None or pt[1].size < 50:
         for k in ("pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz",
-                  "pitch_range_st", "pitch_sd_st", "monotone_pct", "lively_pct"):
+                  "pitch_range_st", "pitch_down_st", "pitch_up_st", "pitch_sd_st",
+                  "pitch_win_sd_p10", "pitch_win_sd_p90", "monotone_pct", "lively_pct"):
             m[k] = None
     else:
         t, f0 = pt
@@ -522,19 +524,29 @@ def compute(audio: np.ndarray, sr: int, segments: list[dict],
         m["pitch_median_hz"] = round(med, 1)
         m["pitch_p5_hz"], m["pitch_p95_hz"] = round(float(p5), 1), round(float(p95), 1)
         m["pitch_range_st"] = round(float(12 * np.log2(p95 / p5)), 1)
+        # сколько полутонов вниз и вверх от средней (той же p5 / p95)
+        m["pitch_down_st"] = round(float(12 * np.log2(p5 / med)), 1)
+        m["pitch_up_st"] = round(float(12 * np.log2(p95 / med)), 1)
         m["pitch_sd_st"] = round(float(np.std(st)), 2)
         mono = live = total = 0
+        win_sd = []
         w0 = 0.0
         while w0 < dur:
             sel = (t >= w0) & (t < w0 + PITCH_WIN_SEC)
             if sel.sum() >= 100:              # хотя бы секунда звонкой речи
                 sd = float(np.std(st[sel]))
+                win_sd.append(sd)
                 total += 1
                 mono += sd < MONOTONE_ST
                 live += sd >= LIVELY_ST
             w0 += PITCH_WIN_SEC
         m["monotone_pct"] = round(100 * mono / total) if total else None
         m["lively_pct"]   = round(100 * live / total) if total else None
+        if len(win_sd) >= 2:
+            a, b = np.quantile(win_sd, [0.1, 0.9])
+            m["pitch_win_sd_p10"], m["pitch_win_sd_p90"] = round(float(a), 2), round(float(b), 2)
+        else:
+            m["pitch_win_sd_p10"] = m["pitch_win_sd_p90"] = None
         # Пик и провал: сглаживаем по полсекунды, чтобы не ловить срывы трекера
         if f0.size >= 50:
             k = 50
@@ -557,9 +569,10 @@ LOG_FIELDS = [
     "words", "wpm", "wpm_speech", "syllables_per_s", "syllables_per_s_total",
     "segment_wpm_max", "segment_wpm_min", "segment_syl_max", "segment_syl_min",
     "segments_fast_pct", "segments_slow_pct",
-    "local_rate_p10", "local_rate_p90", "local_rate_cv_pct", "local_fast_pct", "local_slow_pct",
+    "local_rate_p10", "local_rate_p50", "local_rate_p90", "local_rate_cv_pct", "local_fast_pct", "local_slow_pct",
     "pauses_05_per_min", "pauses_2_per_min", "longest_pause_s", "pauses_at_boundary_pct",
-    "pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz", "pitch_range_st", "pitch_sd_st",
+    "pitch_median_hz", "pitch_p5_hz", "pitch_p95_hz", "pitch_range_st",
+    "pitch_down_st", "pitch_up_st", "pitch_sd_st", "pitch_win_sd_p10", "pitch_win_sd_p90",
     "monotone_pct", "lively_pct", "loudness_range_db",
     "repeats", "fillers_total", "fillers_per_1000", "fillers",
     "engine", "pasted",
